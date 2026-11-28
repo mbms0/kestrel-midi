@@ -598,6 +598,37 @@ impl Preset {
     }
 }
 
+// The preset half of `Bank`'s placement methods, shared with
+// `session::stack_placed`. `name` is the soundfont's, for the error.
+
+pub(crate) fn retain(presets: &mut Vec<Preset>, name: &str, bank: Option<u16>, program: Option<u16>) -> Result<()> {
+    presets.retain(|p| bank.is_none_or(|b| p.bank == b) && program.is_none_or(|g| p.program == g));
+    if presets.is_empty() {
+        bail!(
+            "{name} has no preset at bank {}, program {}",
+            bank.map_or("any".to_string(), |b| b.to_string()),
+            program.map_or("any".to_string(), |g| g.to_string())
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn offset_by(presets: &mut [Preset], offset: u16) {
+    for p in presets {
+        p.bank = p.bank.saturating_add(offset);
+    }
+}
+
+pub(crate) fn move_only(presets: &mut [Preset], name: &str, bank: u16, program: u16) -> Result<()> {
+    let count = presets.len();
+    let [p] = presets else {
+        bail!("remap_to needs a soundfont with exactly one preset, but {name} has {count}");
+    };
+    p.bank = bank;
+    p.program = program;
+    Ok(())
+}
+
 /// Everything the renderer needs from a soundfont.
 pub struct Bank {
     pub pool: Vec<i16>,
@@ -838,7 +869,15 @@ pub fn velocity_atten_cb(vel: u8, veltrack: f32) -> f32 {
 
 impl Bank {
     /// Layer `other` on top of this bank. \[87\]
-    pub fn merge(&mut self, mut other: Bank) {
+    pub fn merge(&mut self, other: Bank) {
+        self.name = format!("{} + {}", self.name, other.name);
+        let presets = self.append(other);
+        self.layer_presets(presets);
+    }
+
+    /// Append `other`'s pool, samples and regions, and return its presets,
+    /// pointing at them here. This bank's presets and name are left alone.
+    pub(crate) fn append(&mut self, mut other: Bank) -> Vec<Preset> {
         let pool_off = self.pool.len() as u32;
         let sample_off = self.samples.len() as u32;
         let region_off = self.regions.len() as u32;
@@ -867,12 +906,15 @@ impl Bank {
                 *r += region_off;
             }
         }
-        for p in other.presets {
+        other.presets
+    }
+
+    /// Put `presets` on top: each replaces what is at its `(bank, program)`.
+    pub(crate) fn layer_presets(&mut self, presets: Vec<Preset>) {
+        for p in presets {
             self.presets.retain(|q| (q.bank, q.program) != (p.bank, p.program));
             self.presets.push(p);
         }
-
-        self.name = format!("{} + {}", self.name, other.name);
     }
 
     /// Move this bank's single preset onto the given programs of bank 0. \[90\]
@@ -898,15 +940,7 @@ impl Bank {
     /// layer answers for those alone. For a layer before `session::stack`, or a
     /// bank used on its own. The samples and regions stay, unreferenced.
     pub fn retain_presets(&mut self, bank: Option<u16>, program: Option<u16>) -> Result<()> {
-        self.presets.retain(|p| bank.is_none_or(|b| p.bank == b) && program.is_none_or(|g| p.program == g));
-        if self.presets.is_empty() {
-            bail!(
-                "{} has no preset at bank {}, program {}",
-                self.name,
-                bank.map_or("any".to_string(), |b| b.to_string()),
-                program.map_or("any".to_string(), |g| g.to_string())
-            );
-        }
+        retain(&mut self.presets, &self.name, bank, program)?;
         self.finish();
         Ok(())
     }
@@ -915,24 +949,14 @@ impl Bank {
     /// as BASSMIDI's `BASS_MIDI_FONT` does with preset -1. Programs are kept.
     /// For a layer before `session::stack`, or a bank used on its own.
     pub fn offset_banks(&mut self, offset: u16) {
-        for p in &mut self.presets {
-            p.bank = p.bank.saturating_add(offset);
-        }
+        offset_by(&mut self.presets, offset);
         self.finish();
     }
 
     /// Move this bank's single preset to `bank` and `program`. For a layer
     /// before `session::stack`, or a bank used on its own.
     pub fn remap_to(&mut self, bank: u16, program: u16) -> Result<()> {
-        if self.presets.len() != 1 {
-            bail!(
-                "remap_to needs a soundfont with exactly one preset, but {} has {}",
-                self.name,
-                self.presets.len()
-            );
-        }
-        self.presets[0].bank = bank;
-        self.presets[0].program = program;
+        move_only(&mut self.presets, &self.name, bank, program)?;
         self.finish();
         Ok(())
     }

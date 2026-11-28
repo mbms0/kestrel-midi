@@ -99,6 +99,63 @@ pub fn stack(
     Ok(bank)
 }
 
+/// Where one layer of `stack_placed` puts its soundfont's presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Every preset, `bank` raised by this much (as `Bank::offset_banks`).
+    Offset(u16),
+    /// Only the preset at this bank and program (as `Bank::retain_presets` with both set).
+    Only { bank: u16, program: u16 },
+    /// A single-preset font moved here (as `Bank::remap_to`).
+    MoveTo { bank: u16, program: u16 },
+}
+
+/// Layer soundfonts that may each be used more than once, keeping one copy of
+/// their samples and regions. `fonts` are loaded banks, one per distinct file.
+/// `layers` is bottom first, each an index into `fonts` and how to place it.
+/// Presets resolve as they would after placing a copy per layer and `stack`ing
+/// those. Every font is kept, whether or not a layer uses it.
+pub fn stack_placed(fonts: Vec<Bank>, layers: &[(usize, Placement)], cfg: &Config) -> Result<Bank> {
+    if layers.is_empty() {
+        bail!("no layers given");
+    }
+    if let Some((i, _)) = layers.iter().find(|(i, _)| *i >= fonts.len()) {
+        bail!("a layer names soundfont {i}, but {} were given, numbered from 0", fonts.len());
+    }
+    let mut fonts = fonts.into_iter();
+    let mut bank = fonts.next().context("no soundfont given")?;
+    // Per font: its name and its presets, pointing into the combined bank.
+    let mut loaded = vec![(bank.name.clone(), std::mem::take(&mut bank.presets))];
+    for font in fonts {
+        // Appending is the only new way past what a sample's start can address.
+        crate::bank::check_pool_frames(
+            (bank.pool.len() + font.pool.len()) as u64,
+            bank.pool_rate,
+            "these soundfonts together",
+        )?;
+        let name = font.name.clone();
+        loaded.push((name, bank.append(font)));
+    }
+    for (n, &(i, placement)) in layers.iter().enumerate() {
+        let (name, mut presets) = (&loaded[i].0, loaded[i].1.clone());
+        match placement {
+            Placement::Offset(offset) => crate::bank::offset_by(&mut presets, offset),
+            Placement::Only { bank, program } => crate::bank::retain(&mut presets, name, Some(bank), Some(program))?,
+            Placement::MoveTo { bank, program } => crate::bank::move_only(&mut presets, name, bank, program)?,
+        }
+        // As in `stack`, the bottom layer is taken whole, repeats and all.
+        if n == 0 {
+            bank.presets = presets;
+        } else {
+            bank.layer_presets(presets);
+        }
+    }
+    bank.name = layers.iter().map(|&(i, _)| loaded[i].0.as_str()).collect::<Vec<_>>().join(" + ");
+    bank.build_params(cfg);
+    bank.finish();
+    Ok(bank)
+}
+
 /// What an output path asks Kestrel to write.
 #[derive(Debug)]
 pub enum Target {
@@ -1864,5 +1921,158 @@ mod tests {
         .unwrap();
         assert!(end.starts_with(r#"{"type":"summary","t":2.0,"bytes":1,"#), "{end}");
         assert!(end.contains(r#""cancelled":true"#), "{end}");
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    use super::{stack, stack_placed, Placement};
+    use crate::bank::{Bank, Preset};
+    use crate::{cpu::CpuSynth, load_bank, Config, Driver};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use Placement::{MoveTo, Offset, Only};
+
+    /// Two presets in the first file, one in the second.
+    fn fonts(dir: &str) -> (PathBuf, [PathBuf; 2]) {
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("rich.sf2"), dir.join("sine.sf2")];
+        crate::testkit::rich_sf2(&files[0], 48_000).unwrap();
+        crate::testkit::simple_sf2(&files[1], 48_000).unwrap();
+        (dir, files)
+    }
+
+    /// The second file replaces a preset of the first, which then takes it back.
+    const LAYERS: [(usize, Placement); 5] = [
+        (0, Offset(0)),
+        (1, Offset(0)),
+        (0, Only { bank: 0, program: 0 }),
+        (0, Offset(5)),
+        (1, MoveTo { bank: 5, program: 1 }),
+    ];
+
+    fn both(files: &[PathBuf; 2], layers: &[(usize, Placement)], cfg: &Config) -> (Bank, Bank) {
+        let load = |i: usize| load_bank(&files[i], cfg).unwrap();
+        let mut copies = layers.iter().map(|&(i, placement)| {
+            let mut b = load(i);
+            match placement {
+                Offset(o) => b.offset_banks(o),
+                Only { bank, program } => b.retain_presets(Some(bank), Some(program)).unwrap(),
+                MoveTo { bank, program } => b.remap_to(bank, program).unwrap(),
+            }
+            Ok(b)
+        });
+        let bottom = copies.next().unwrap().unwrap();
+        let old = stack(bottom, layers.len() - 1, copies, None, cfg).unwrap();
+        let new = stack_placed(vec![load(0), load(1)], layers, cfg).unwrap();
+        (old, new)
+    }
+
+    /// What a preset plays, independent of where the bank stores it.
+    fn describe(b: &Bank, p: &Preset) -> String {
+        let regions: Vec<_> = p
+            .regions
+            .iter()
+            .map(|&r| {
+                let r = &b.regions[r as usize];
+                let s = &b.samples[r.sample as usize];
+                let data = &b.pool[s.start as usize..(s.start + s.len) as usize];
+                (&s.name, data, r.key_lo, r.key_hi, r.vel_lo, r.vel_hi, r.pan, r.attenuation_cb)
+            })
+            .collect();
+        format!("{} {} {} {:?} {regions:?}", p.bank, p.program, p.name, p.key_index)
+    }
+
+    #[test]
+    fn a_file_placed_three_times_is_stored_once() {
+        let (_, files) = fonts("kestrel_placed_once");
+        let cfg = Config::default();
+        let one = load_bank(&files[0], &cfg).unwrap();
+        let layers = [(0, Offset(0)), (0, Offset(5)), (0, Only { bank: 0, program: 1 })];
+        let b = stack_placed(vec![load_bank(&files[0], &cfg).unwrap()], &layers, &cfg).unwrap();
+        assert_eq!(b.pool.len(), one.pool.len());
+        assert_eq!((b.samples.len(), b.regions.len()), (one.samples.len(), one.regions.len()));
+        assert_eq!(b.presets.len(), 4);
+    }
+
+    #[test]
+    fn every_program_resolves_as_it_does_stacked() {
+        let (_, files) = fonts("kestrel_placed_resolve");
+        let cfg = Config::default();
+        // The second list has one layer, which `stack` takes as it is.
+        for layers in [&LAYERS[..], &LAYERS[3..4]] {
+            let (old, new) = both(&files, layers, &cfg);
+            let keys = |b: &Bank| b.index.iter().map(|e| e.0).collect::<Vec<_>>();
+            assert_eq!(keys(&new), keys(&old));
+            let all = |b: &Bank| b.presets.iter().map(|p| describe(b, p)).collect::<Vec<_>>();
+            let (was, is) = (all(&old), all(&new));
+            for bank in (0..=129).chain([u16::MAX]) {
+                for program in 0..128 {
+                    let at = |b: &Bank| b.find_preset(bank, program).unwrap() as usize;
+                    assert!(is[at(&new)] == was[at(&old)], "{bank}:{program} resolves differently");
+                }
+            }
+        }
+        let (old, new) = both(&files, &LAYERS, &cfg);
+        assert_eq!(new.name, old.name);
+        assert!(new.pool.len() < old.pool.len());
+    }
+
+    #[test]
+    fn a_placed_stack_renders_the_same_bits() {
+        let (dir, files) = fonts("kestrel_placed_render");
+        let cfg = Config::default();
+        let midi = dir.join("placed.mid");
+        let mut events = Vec::new();
+        // One channel on each placed (bank, program).
+        for (ch, (bank, program)) in [(0, 0), (0, 1), (5, 0), (5, 1)].into_iter().enumerate() {
+            let ch = ch as u8;
+            events.push((0.0, [0xB0 | ch, 0, bank], 3));
+            events.push((0.0, [0xC0 | ch, program, 0], 2));
+            for (i, key) in [48, 60, 72].into_iter().enumerate() {
+                let at = 0.01 + i as f64 * 0.1 + ch as f64 * 0.02;
+                events.push((at, [0x90 | ch, key, 100], 3));
+                events.push((at + 0.15, [0x80 | ch, key, 0], 3));
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::testkit::event_midi(&midi, &events).unwrap();
+
+        let render = |bank: Bank| -> Vec<u32> {
+            let bank = Arc::new(bank);
+            let mut synth = CpuSynth::new(&cfg, bank.clone());
+            let mut driver = Driver::open(&cfg, bank, &midi).unwrap();
+            let mut block = vec![0.0f32; cfg.block_samples()];
+            let mut all = Vec::new();
+            while driver.next_block(&mut synth, &mut block).unwrap() {
+                all.extend(block.iter().map(|v| v.to_bits()));
+            }
+            all
+        };
+        let (old, new) = both(&files, &LAYERS, &cfg);
+        let (old, new) = (render(old), render(new));
+        assert!(old.iter().any(|&v| f32::from_bits(v).abs() > 0.01), "the fixture made no sound");
+        assert!(old == new, "the renders differ");
+    }
+
+    #[test]
+    fn a_bad_layer_list_is_refused() {
+        let (_, files) = fonts("kestrel_placed_errors");
+        let cfg = Config::default();
+        let load = || files.iter().map(|f| load_bank(f, &cfg).unwrap()).collect::<Vec<_>>();
+        let err = |layers: &[(usize, Placement)]| stack_placed(load(), layers, &cfg).err().unwrap().to_string();
+
+        assert!(err(&[]).contains("no layers"));
+        assert!(err(&[(0, Offset(0)), (2, Offset(0))]).contains("soundfont 2"));
+        assert!(stack_placed(Vec::new(), &[(0, Offset(0))], &cfg).is_err());
+
+        let missing = Only { bank: 128, program: 0 };
+        let want = load().remove(0).retain_presets(Some(128), Some(0)).unwrap_err().to_string();
+        assert_eq!(err(&[(1, Offset(0)), (0, missing)]), want);
+
+        let moved = MoveTo { bank: 5, program: 40 };
+        let want = load().remove(0).remap_to(5, 40).unwrap_err().to_string();
+        assert_eq!(err(&[(1, Offset(0)), (0, moved)]), want);
     }
 }
