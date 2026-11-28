@@ -911,6 +911,32 @@ impl Bank {
         Ok(())
     }
 
+    /// Shift every preset up by `offset` banks, percussion (bank 128) included,
+    /// as BASSMIDI's `BASS_MIDI_FONT` does with preset -1. Programs are kept.
+    /// For a layer before `session::stack`, or a bank used on its own.
+    pub fn offset_banks(&mut self, offset: u16) {
+        for p in &mut self.presets {
+            p.bank = p.bank.saturating_add(offset);
+        }
+        self.finish();
+    }
+
+    /// Move this bank's single preset to `bank` and `program`. For a layer
+    /// before `session::stack`, or a bank used on its own.
+    pub fn remap_to(&mut self, bank: u16, program: u16) -> Result<()> {
+        if self.presets.len() != 1 {
+            bail!(
+                "remap_to needs a soundfont with exactly one preset, but {} has {}",
+                self.name,
+                self.presets.len()
+            );
+        }
+        self.presets[0].bank = bank;
+        self.presets[0].program = program;
+        self.finish();
+        Ok(())
+    }
+
     pub fn finish(&mut self) {
         for p in &mut self.presets {
             p.build_key_index(&self.regions);
@@ -1591,5 +1617,73 @@ mod tests {
 
         let mut none = crate::load_bank(&rich, &cfg).unwrap();
         assert!(none.retain_presets(Some(128), None).is_err());
+    }
+
+    fn name_at(b: &Bank, bank: u16, prog: u16) -> &str {
+        &b.presets[b.find_preset(bank, prog).unwrap() as usize].name
+    }
+
+    #[test]
+    fn an_offset_layer_resolves_at_its_new_banks() {
+        let dir = std::env::temp_dir().join("kestrel_bank_offset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sine, rich) = (dir.join("sine.sf2"), dir.join("rich.sf2"));
+        crate::testkit::simple_sf2(&sine, 48_000).unwrap();
+        crate::testkit::rich_sf2(&rich, 48_000).unwrap();
+        let cfg = crate::Config::default();
+
+        let mut top = crate::load_bank(&rich, &cfg).unwrap();
+        top.offset_banks(5);
+        assert_eq!(name_at(&top, 5, 0), "split");
+        assert_eq!(name_at(&top, 5, 1), "split quiet");
+        let under = crate::load_bank(&sine, &cfg).unwrap();
+        let b = crate::session::stack(under, 1, std::iter::once(Ok(top)), None, &cfg).unwrap();
+        assert_eq!(name_at(&b, 0, 0), "sine");
+        assert_eq!(name_at(&b, 5, 0), "split");
+        assert_eq!(name_at(&b, 5, 1), "split quiet");
+
+        let mut same = crate::load_bank(&rich, &cfg).unwrap();
+        let before = same.index.clone();
+        same.offset_banks(0);
+        assert_eq!(same.index, before);
+        let pairs: Vec<_> = same.presets.iter().map(|p| (p.bank, p.program)).collect();
+        assert_eq!(pairs, [(0, 0), (0, 1)]);
+
+        // Percussion moves like any other bank, and the top of the range saturates.
+        same.presets[1].bank = 128;
+        same.offset_banks(1);
+        assert_eq!((same.presets[0].bank, same.presets[1].bank), (1, 129));
+        same.offset_banks(u16::MAX);
+        assert_eq!((same.presets[0].bank, same.presets[1].bank), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn a_single_preset_moves_to_any_bank_and_program() {
+        let dir = std::env::temp_dir().join("kestrel_bank_remap_to");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sine, rich) = (dir.join("sine.sf2"), dir.join("rich.sf2"));
+        crate::testkit::simple_sf2(&sine, 48_000).unwrap();
+        crate::testkit::rich_sf2(&rich, 48_000).unwrap();
+        let mut wav = crate::wav::WavWriter::create(dir.join("one.wav"), 48_000, 1, crate::wav::SampleFormat::Pcm16).unwrap();
+        wav.write_block(&[0.5; 64]).unwrap();
+        wav.finish().unwrap();
+        let sfz = dir.join("moved.sfz");
+        std::fs::write(&sfz, "<region> sample=one.wav\n").unwrap();
+        let cfg = crate::Config::default();
+
+        for (bank, prog) in [(5, 40), (128, 0)] {
+            let mut top = crate::load_bank(&sfz, &cfg).unwrap();
+            top.remap_to(bank, prog).unwrap();
+            assert_eq!(top.index, [((bank, prog), 0)]);
+            assert_eq!(name_at(&top, bank, prog), "moved");
+            let under = crate::load_bank(&sine, &cfg).unwrap();
+            let b = crate::session::stack(under, 1, std::iter::once(Ok(top)), None, &cfg).unwrap();
+            assert_eq!(name_at(&b, bank, prog), "moved");
+            assert_eq!(name_at(&b, 0, 0), "sine");
+        }
+
+        let mut many = crate::load_bank(&rich, &cfg).unwrap();
+        let err = many.remap_to(5, 40).unwrap_err().to_string();
+        assert!(err.contains("exactly one preset") && err.ends_with("has 2"), "{err}");
     }
 }
