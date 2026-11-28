@@ -613,10 +613,18 @@ pub(crate) fn retain(presets: &mut Vec<Preset>, name: &str, bank: Option<u16>, p
     Ok(())
 }
 
-pub(crate) fn offset_by(presets: &mut [Preset], offset: u16) {
-    for p in presets {
-        p.bank = p.bank.saturating_add(offset);
+pub(crate) fn offset_by(presets: &mut Vec<Preset>, name: &str, offset: i16) -> Result<()> {
+    // The lowest bank that does not land below 0.
+    let floor = if offset < 0 { offset.unsigned_abs() } else { 0 };
+    // Checked before anything is dropped, so an error changes nothing.
+    if floor > 0 && presets.iter().all(|p| p.bank < floor) {
+        bail!("{name} has no preset at bank {floor} or above, so offset {offset} leaves none");
     }
+    presets.retain(|p| p.bank >= floor);
+    for p in presets {
+        p.bank = p.bank.saturating_add_signed(offset);
+    }
+    Ok(())
 }
 
 pub(crate) fn move_only(presets: &mut [Preset], name: &str, bank: u16, program: u16) -> Result<()> {
@@ -945,12 +953,15 @@ impl Bank {
         Ok(())
     }
 
-    /// Shift every preset up by `offset` banks, percussion (bank 128) included,
+    /// Shift every preset by `offset` banks, percussion (bank 128) included,
     /// as BASSMIDI's `BASS_MIDI_FONT` does with preset -1. Programs are kept.
-    /// For a layer before `session::stack`, or a bank used on its own.
-    pub fn offset_banks(&mut self, offset: u16) {
-        offset_by(&mut self.presets, offset);
+    /// A preset that would land below bank 0 is dropped, and an offset that
+    /// would drop them all is an error. For a layer before `session::stack`, or
+    /// a bank used on its own.
+    pub fn offset_banks(&mut self, offset: i16) -> Result<()> {
+        offset_by(&mut self.presets, &self.name, offset)?;
         self.finish();
+        Ok(())
     }
 
     /// Move this bank's single preset to `bank` and `program`. For a layer
@@ -1657,7 +1668,7 @@ mod tests {
         let cfg = crate::Config::default();
 
         let mut top = crate::load_bank(&rich, &cfg).unwrap();
-        top.offset_banks(5);
+        top.offset_banks(5).unwrap();
         assert_eq!(name_at(&top, 5, 0), "split");
         assert_eq!(name_at(&top, 5, 1), "split quiet");
         let under = crate::load_bank(&sine, &cfg).unwrap();
@@ -1668,17 +1679,36 @@ mod tests {
 
         let mut same = crate::load_bank(&rich, &cfg).unwrap();
         let before = same.index.clone();
-        same.offset_banks(0);
+        same.offset_banks(0).unwrap();
         assert_eq!(same.index, before);
         let pairs: Vec<_> = same.presets.iter().map(|p| (p.bank, p.program)).collect();
         assert_eq!(pairs, [(0, 0), (0, 1)]);
 
         // Percussion moves like any other bank, and the top of the range saturates.
         same.presets[1].bank = 128;
-        same.offset_banks(1);
+        same.offset_banks(1).unwrap();
         assert_eq!((same.presets[0].bank, same.presets[1].bank), (1, 129));
-        same.offset_banks(u16::MAX);
+        (same.presets[0].bank, same.presets[1].bank) = (u16::MAX - 1, u16::MAX);
+        same.offset_banks(i16::MAX).unwrap();
         assert_eq!((same.presets[0].bank, same.presets[1].bank), (u16::MAX, u16::MAX));
+
+        // Down: bank 0 is dropped rather than clamped onto what lands there.
+        let mut down = crate::load_bank(&rich, &cfg).unwrap();
+        let mut kit = down.presets[1].clone();
+        kit.bank = 128;
+        down.presets[1].bank = 1;
+        down.presets.push(kit);
+        down.offset_banks(-1).unwrap();
+        assert_eq!(down.index, [((0, 1), 0), ((127, 1), 1)]);
+        assert_eq!(name_at(&down, 0, 1), "split quiet");
+        assert_eq!(name_at(&down, 127, 1), "split quiet");
+
+        // Dropping every preset is refused, and leaves the bank as it was.
+        let before = down.index.clone();
+        let err = down.offset_banks(-128).unwrap_err().to_string();
+        assert!(err.starts_with(&down.name) && err.contains("offset -128"), "{err}");
+        assert!(down.offset_banks(i16::MIN).is_err());
+        assert_eq!((down.index.clone(), down.presets.len()), (before, 2));
     }
 
     #[test]

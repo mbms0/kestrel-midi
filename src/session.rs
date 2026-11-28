@@ -102,8 +102,8 @@ pub fn stack(
 /// Where one layer of `stack_placed` puts its soundfont's presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// Every preset, `bank` raised by this much (as `Bank::offset_banks`).
-    Offset(u16),
+    /// Every preset, `bank` shifted by this much (as `Bank::offset_banks`).
+    Offset(i16),
     /// Only the preset at this bank and program (as `Bank::retain_presets` with both set).
     Only { bank: u16, program: u16 },
     /// A single-preset font moved here (as `Bank::remap_to`).
@@ -139,7 +139,7 @@ pub fn stack_placed(fonts: Vec<Bank>, layers: &[(usize, Placement)], cfg: &Confi
     for (n, &(i, placement)) in layers.iter().enumerate() {
         let (name, mut presets) = (&loaded[i].0, loaded[i].1.clone());
         match placement {
-            Placement::Offset(offset) => crate::bank::offset_by(&mut presets, offset),
+            Placement::Offset(offset) => crate::bank::offset_by(&mut presets, name, offset)?,
             Placement::Only { bank, program } => crate::bank::retain(&mut presets, name, Some(bank), Some(program))?,
             Placement::MoveTo { bank, program } => crate::bank::move_only(&mut presets, name, bank, program)?,
         }
@@ -1944,20 +1944,32 @@ mod placed_tests {
     }
 
     /// The second file replaces a preset of the first, which then takes it back.
-    const LAYERS: [(usize, Placement); 5] = [
+    const LAYERS: [(usize, Placement); 6] = [
         (0, Offset(0)),
         (1, Offset(0)),
+        // Drops the first file's bank 0, which its other layers keep.
+        (0, Offset(-1)),
         (0, Only { bank: 0, program: 0 }),
         (0, Offset(5)),
         (1, MoveTo { bank: 5, program: 1 }),
     ];
 
     fn both(files: &[PathBuf; 2], layers: &[(usize, Placement)], cfg: &Config) -> (Bank, Bank) {
-        let load = |i: usize| load_bank(&files[i], cfg).unwrap();
+        // The first file also has a preset at bank 2, for a negative offset to move.
+        let load = |i: usize| {
+            let mut b = load_bank(&files[i], cfg).unwrap();
+            if i == 0 {
+                let mut high = b.presets[1].clone();
+                high.bank = 2;
+                b.presets.push(high);
+                b.finish();
+            }
+            b
+        };
         let mut copies = layers.iter().map(|&(i, placement)| {
             let mut b = load(i);
             match placement {
-                Offset(o) => b.offset_banks(o),
+                Offset(o) => b.offset_banks(o).unwrap(),
                 Only { bank, program } => b.retain_presets(Some(bank), Some(program)).unwrap(),
                 MoveTo { bank, program } => b.remap_to(bank, program).unwrap(),
             }
@@ -2000,8 +2012,8 @@ mod placed_tests {
     fn every_program_resolves_as_it_does_stacked() {
         let (_, files) = fonts("kestrel_placed_resolve");
         let cfg = Config::default();
-        // The second list has one layer, which `stack` takes as it is.
-        for layers in [&LAYERS[..], &LAYERS[3..4]] {
+        // The last two lists have one layer each, which `stack` takes as it is.
+        for layers in [&LAYERS[..], &LAYERS[2..3], &LAYERS[4..5]] {
             let (old, new) = both(&files, layers, &cfg);
             let keys = |b: &Bank| b.index.iter().map(|e| e.0).collect::<Vec<_>>();
             assert_eq!(keys(&new), keys(&old));
